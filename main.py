@@ -1,25 +1,17 @@
 import os
 import sys
 
-sys.setrecursionlimit(10000)
-
-_cache = {}
-
-POP = [bin(i).count("1") for i in range(256)]
-LOW = [(i & -i).bit_length() - 1 if i else -1 for i in range(256)]
-HIGH = [i.bit_length() - 1 if i else -1 for i in range(256)]
+POP = [i.bit_count() for i in range(256)]
 STR = ["0", "1", "2", "3", "4", "5", "6", "7", "8"]
-
-
-class _Abort(Exception):
-    pass
+_TC = {}
 
 
 def _tables(n):
-    t = _cache.get(n)
+    t = _TC.get(n)
     if t is not None:
         return t
     m = n * n
+    full = (1 << n) - 1
     peers = []
     for i in range(m):
         r, c = divmod(i, n)
@@ -36,103 +28,132 @@ def _tables(n):
         units.append([r * n + c for c in range(n)])
     for c in range(n):
         units.append([r * n + c for r in range(n)])
-    bits = [1 << v for v in range(n)]
-    full = (1 << n) - 1
-    # below[v] = mask of values < v (v is 0-based bit index); above[v] = values > v
-    below = [(1 << v) - 1 for v in range(n)]
-    above = [full ^ ((1 << (v + 1)) - 1) for v in range(n)]
-    below_eq = [(1 << (v + 1)) - 1 for v in range(n)]
-    above_eq = [full ^ ((1 << v) - 1) for v in range(n)]
-    t = (peers, units, bits, full, below, above, below_eq, above_eq)
-    _cache[n] = t
+    # dbits[i]: row-unit bit | column-unit bit (dirty-unit mask).
+    # HI[x]: values below max(x). LO[x]: values above min(x).
+    dbits = [(1 << (i // n)) | (1 << (n + (i % n))) for i in range(m)]
+    HI = [((1 << (i.bit_length() - 1)) - 1) if i else 0 for i in range(256)]
+    LO = [(full ^ (((i & -i) << 1) - 1)) if i else full for i in range(256)]
+    t = (peers, units, dbits, full, HI, LO)
+    _TC[n] = t
     return t
 
 
-def solve_one(n, givens, pairs):
-    peers, units, bits, full, below, above, below_eq, above_eq = _tables(n)
+class _Abort(Exception):
+    pass
+
+
+def solve_one(n, givens, nums, pos, k):
+    peers, units, dbits, full, HI, LO = _tables(n)
     m = n * n
-    ineq = [[] for _ in range(m)]
-    for a, b in pairs:
+    ineq = [[] for _ in range(m)]  # ineq[i]: (other, i_is_smaller)
+    endpoints = []
+    seen_ep = bytearray(m)
+    for _ in range(k):
+        a = nums[pos] * n + nums[pos + 1]
+        b = nums[pos + 2] * n + nums[pos + 3]
+        pos += 4
         ineq[a].append((b, True))
         ineq[b].append((a, False))
+        if not seen_ep[a]:
+            seen_ep[a] = 1
+            endpoints.append(a)
+        if not seen_ep[b]:
+            seen_ep[b] = 1
+            endpoints.append(b)
 
-    dom0 = [full] * m
+    dom = [full] * m
+    pcs = [n] * m
+    initq = list(endpoints)
     for i, g in enumerate(givens):
         if g:
-            dom0[i] = 1 << (g - 1)
+            dom[i] = 1 << (g - 1)
+            pcs[i] = 1
+            if not seen_ep[i]:
+                seen_ep[i] = 1
+                initq.append(i)
 
-    # Queue-driven propagation to a fixed point.
-    # dom is mutated in place; queue holds cells whose domain just shrank.
-    def propagate(dom, queue):
+    # Queue-driven propagation: singleton values leave their row and
+    # column; each inequality trims the smaller cell below the
+    # larger one's maximum and the larger above the smaller one's
+    # minimum. When the queue drains, units touched since the last
+    # scan are swept for hidden singles and naked pairs.
+    def propagate(dom, pcs, queue):
         inq = bytearray(m)
+        dirty = 0
+        qa = queue.append
+        qp = queue.pop
         for i in queue:
             inq[i] = 1
-        pop = POP
-        low = LOW
-        high = HIGH
+            dirty |= dbits[i]
         while True:
             while queue:
-                i = queue.pop()
+                i = qp()
                 inq[i] = 0
                 mi = dom[i]
                 if mi == 0:
                     return False
-                if mi & (mi - 1) == 0:
+                if pcs[i] == 1:
+                    nmi = ~mi
                     for p in peers[i]:
                         mp = dom[p]
-                        if mp & mi:
-                            mp &= ~mi
-                            if mp == 0:
+                        nm = mp & nmi
+                        if nm != mp:
+                            if nm == 0:
                                 return False
-                            dom[p] = mp
+                            dom[p] = nm
+                            pcs[p] -= 1
+                            dirty |= dbits[p]
                             if not inq[p]:
                                 inq[p] = 1
-                                queue.append(p)
+                                qa(p)
                 for j, i_smaller in ineq[i]:
-                    if i_smaller:
-                        a, b = i, j
-                    else:
-                        a, b = j, i
+                    a, b = (i, j) if i_smaller else (j, i)
                     ma = dom[a]
                     mb = dom[b]
-                    # a < max(b)
-                    na = ma & below[high[mb]]
+                    na = ma & HI[mb]
                     if na != ma:
                         if na == 0:
                             return False
                         dom[a] = na
+                        pcs[a] = POP[na]
+                        dirty |= dbits[a]
                         ma = na
                         if not inq[a]:
                             inq[a] = 1
-                            queue.append(a)
-                    # b > min(a)
-                    nb = mb & above[low[ma]]
+                            qa(a)
+                    nb = mb & LO[ma]
                     if nb != mb:
                         if nb == 0:
                             return False
                         dom[b] = nb
+                        pcs[b] = POP[nb]
+                        dirty |= dbits[b]
                         if not inq[b]:
                             inq[b] = 1
-                            queue.append(b)
-            # One scan per row/column: coverage, hidden singles and
-            # naked pairs (two cells sharing a 2-value mask remove
-            # those values from the rest of the unit).
-            changed = False
-            for unit in units:
+                            qa(b)
+            if not dirty:
+                return True
+            d = dirty
+            dirty = 0
+            while d:
+                bit = d & -d
+                d ^= bit
+                unit = units[bit.bit_length() - 1]
                 once = 0
                 twice = 0
                 all_single = True
                 seen = []
-                pair_masks = []
+                pairmasks = []
                 for c in unit:
                     mc = dom[c]
                     twice |= once & mc
                     once |= mc
-                    if mc & (mc - 1):
+                    pc = pcs[c]
+                    if pc > 1:
                         all_single = False
-                        if pop[mc] == 2:
+                        if pc == 2:
                             if mc in seen:
-                                pair_masks.append(mc)
+                                pairmasks.append(mc)
                             else:
                                 seen.append(mc)
                 if all_single:
@@ -141,18 +162,19 @@ def solve_one(n, givens, pairs):
                     return False
                 hidden = once & ~twice
                 while hidden:
-                    bit = hidden & -hidden
-                    hidden ^= bit
+                    hb = hidden & -hidden
+                    hidden ^= hb
                     for c in unit:
-                        if dom[c] & bit:
-                            if dom[c] != bit:
-                                dom[c] = bit
+                        if dom[c] & hb:
+                            if dom[c] != hb:
+                                dom[c] = hb
+                                pcs[c] = 1
+                                dirty |= dbits[c]
                                 if not inq[c]:
                                     inq[c] = 1
-                                    queue.append(c)
-                                changed = True
+                                    qa(c)
                             break
-                for pm in pair_masks:
+                for pm in pairmasks:
                     for c in unit:
                         mc = dom[c]
                         if mc != pm and mc & pm:
@@ -160,118 +182,88 @@ def solve_one(n, givens, pairs):
                             if mc == 0:
                                 return False
                             dom[c] = mc
+                            pcs[c] = POP[mc]
+                            dirty |= dbits[c]
                             if not inq[c]:
                                 inq[c] = 1
-                                queue.append(c)
-                            changed = True
-            if not changed:
-                return True
+                                qa(c)
 
-    def dyn_deg(i, pcs):
-        d = 0
-        for p in peers[i]:
-            if pcs[p] > 1:
-                d += 1
-        for j, _sm in ineq[i]:
-            if pcs[j] > 1:
-                d += 2
-        return d
-
-    def search(dom, queue, var_mode, rng, budget):
+    def search(dom, pcs, queue, budget):
         budget[0] -= 1
         if budget[0] < 0:
             raise _Abort()
-        if not propagate(dom, queue):
+        if not propagate(dom, pcs, queue):
             return None
-        pcs = [POP[x] for x in dom]
+        # MRV in one pass; ties on dynamic degree (unresolved
+        # peers, inequality neighbours weighted double).
         best = -1
-        if var_mode == 1:
-            # dom/deg: smallest domain-to-degree ratio.
-            best_key = None
-            for i in range(m):
-                pc = pcs[i]
-                if pc <= 1:
-                    continue
-                key = (pc / (dyn_deg(i, pcs) + 1), pc)
-                if best_key is None or key < best_key:
-                    best_key = key
-                    best = i
-            if best < 0:
-                return dom
-        else:
-            # MRV, tie-break on dynamic degree (unresolved peers,
-            # inequality neighbours weighted double).
-            min_pc = 100
-            for pc in pcs:
-                if 1 < pc < min_pc:
-                    min_pc = pc
-            if min_pc == 100:
-                return dom
-            best_d = -1
-            for i in range(m):
-                if pcs[i] != min_pc:
-                    continue
-                d = dyn_deg(i, pcs)
-                if d > best_d:
-                    best_d = d
-                    best = i
-        # Value order: least constraining first. The score counts
-        # peers holding the value plus, for each inequality
-        # neighbour, how many of its values the choice would remove.
-        cand = []
+        bp = 100
+        bd = -1
+        for i in range(m):
+            pc = pcs[i]
+            if pc <= 1 or pc > bp:
+                continue
+            d = 0
+            for p in peers[i]:
+                if pcs[p] > 1:
+                    d += 1
+            for j, _sm in ineq[i]:
+                if pcs[j] > 1:
+                    d += 2
+            if pc < bp or d > bd:
+                bp = pc
+                bd = d
+                best = i
+        if best < 0:
+            return dom
         mm = dom[best]
         while mm:
             bit = mm & -mm
             mm ^= bit
-            score = 0
-            for p in peers[best]:
-                if dom[p] & bit:
-                    score += 1
-            v = LOW[bit]
-            for j, i_smaller in ineq[best]:
-                if i_smaller:
-                    score += POP[dom[j] & below_eq[v]]
-                else:
-                    score += POP[dom[j] & above_eq[v]]
-            cand.append((score, bit))
-        cand.sort()
-        bits = [b for _s, b in cand]
-        if rng is not None:
-            rng.shuffle(bits)
-        for bit in bits:
             nd = dom[:]
+            np_ = pcs[:]
             nd[best] = bit
-            r = search(nd, [best], var_mode, rng, budget)
+            np_[best] = 1
+            r = search(nd, np_, [best], budget)
             if r is not None:
                 return r
         return None
 
-    # Primary strategy first; the node budget only trips on a
-    # pathological puzzle, where a different variable order and
-    # then seeded randomised restarts take over.
-    sol = None
-    seed = n * 1000003 + sum(givens) * 9176 + len(pairs) * 131
-    for a, b in pairs:
-        seed += a * 31 + b
-    attempts = [(0, None, 4000), (1, None, 4000)]
-    limit = 2000
-    for k in range(8):
-        attempts.append((0, seed + k * 7919, limit))
-        limit *= 2
-    attempts.append((0, None, 10 ** 9))
-    for var_mode, rng_seed, node_limit in attempts:
-        rng = None
-        if rng_seed is not None:
-            import random
+    def probe(dom, pcs):
+        # Singleton consistency, used only if plain search exceeds
+        # its node budget on a pathological puzzle.
+        progress = True
+        while progress:
+            progress = False
+            for i in range(m):
+                if pcs[i] <= 1:
+                    continue
+                mm = dom[i]
+                while mm:
+                    bit = mm & -mm
+                    mm ^= bit
+                    nd = dom[:]
+                    np_ = pcs[:]
+                    nd[i] = bit
+                    np_[i] = 1
+                    if not propagate(nd, np_, [i]):
+                        dom[i] &= ~bit
+                        pcs[i] -= 1
+                        if pcs[i] == 0:
+                            return
+                        progress = True
+                        if not propagate(dom, pcs, [i]):
+                            return
+                        break
 
-            rng = random.Random(rng_seed)
-        try:
-            sol = search(dom0[:], list(range(m)), var_mode, rng, [node_limit])
-        except _Abort:
-            continue
-        if sol is not None:
-            break
-    # Puzzles are guaranteed solvable with a unique solution.
+    propagate(dom, pcs, list(initq))
+    try:
+        sol = search(dom[:], pcs[:], [], [150])
+    except _Abort:
+        sol = None
+    if sol is None:
+        probe(dom, pcs)
+        sol = search(dom, pcs, [], [10 ** 9])
     return [sol[i].bit_length() for i in range(m)]
 
 
@@ -284,6 +276,7 @@ def solve_batch(data):
     pos += 1
     out_lines = []
     append = out_lines.append
+    get = STR.__getitem__
     for _ in range(t):
         n = nums[pos]
         k = nums[pos + 1]
@@ -291,29 +284,25 @@ def solve_batch(data):
         m = n * n
         givens = nums[pos:pos + m]
         pos += m
-        pairs = []
-        for _ in range(k):
-            r1 = nums[pos]
-            c1 = nums[pos + 1]
-            r2 = nums[pos + 2]
-            c2 = nums[pos + 3]
-            pos += 4
-            pairs.append((r1 * n + c1, r2 * n + c2))
-        grid = solve_one(n, givens, pairs)
+        grid = solve_one(n, givens, nums, pos, k)
+        pos += 4 * k
         for r in range(n):
-            append(" ".join(map(STR.__getitem__, grid[r * n:(r + 1) * n])))
+            append(" ".join(map(get, grid[r * n:(r + 1) * n])))
     return ("\n".join(out_lines) + "\n").encode()
 
 
 def main():
     inp = None
     outp = None
-    if os.path.isdir("/input"):
-        for name in sorted(os.listdir("/input")):
-            if name.endswith(".in"):
-                inp = os.path.join("/input", name)
-                outp = os.path.join("/output", name[:-3] + ".out")
-                break
+    try:
+        names = os.listdir("/input")
+    except OSError:
+        names = []
+    for name in names:
+        if name.endswith(".in"):
+            inp = os.path.join("/input", name)
+            outp = os.path.join("/output", name[:-3] + ".out")
+            break
     if inp is not None:
         with open(inp, "rb") as f:
             data = f.read()
