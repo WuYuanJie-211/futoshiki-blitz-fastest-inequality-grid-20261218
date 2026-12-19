@@ -18,13 +18,15 @@ whose masks just shrank drives propagation to a fixed point:
   empty cells and along inequality chains;
 - every row and column is scanned for hidden singles and naked pairs.
 
-Search branches on the cell with the fewest remaining values, breaking
-ties by dynamic degree (unresolved peers, with inequality neighbours
-counted double). Values are tried least-constraining first, scored by
-how many peers hold the value plus how many values the choice would
-remove from inequality neighbours. A node budget guards against
-pathological puzzles: past it, a dom/deg variable order and then seeded
-randomised restarts take over.
+Domain sizes are read off the masks with a popcount table where they
+are needed instead of being maintained in a parallel list, and each
+inequality is stored once as an ordered (smaller, larger) pair on both
+endpoints, so propagation never rebuilds the pair or tests which end
+popped. Search branches on the cell with the fewest remaining values;
+the dynamic-degree tie-break (unresolved peers, inequality neighbours
+counted double) is computed only for cells tied at that minimum. A
+node budget guards against pathological puzzles: past it, singleton
+consistency probing takes over before the final search.
 
 ## Input and output
 
